@@ -331,6 +331,89 @@ assert_eq $'0 153\n2 165\n0 153' "$(cat "$RETRY_CALLS")" \
     "failed CPU pair write is retried without rewriting the successful system pair"
 
 # ---------------------------------------------------------------------------
+# read_disk_temps: NVMe Composite filtering & SATA smartctl fallback
+# ---------------------------------------------------------------------------
+log_test "read_disk_temps reads NVMe Composite only and falls back to smartctl for SATA"
+
+# Re-source in subshells so earlier read_disk_temps stubs do not shadow the real function.
+NVME_LABELED_DIR="$TEST_TMP_DIR/hwmon_nvme_labeled"
+mkdir -p "$NVME_LABELED_DIR/hwmon0"
+echo "nvme" > "$NVME_LABELED_DIR/hwmon0/name"
+echo "Composite" > "$NVME_LABELED_DIR/hwmon0/temp1_label"
+echo "42000" > "$NVME_LABELED_DIR/hwmon0/temp1_input"
+echo "Sensor 1" > "$NVME_LABELED_DIR/hwmon0/temp2_label"
+echo "63000" > "$NVME_LABELED_DIR/hwmon0/temp2_input"
+
+NVME_NOLABEL_DIR="$TEST_TMP_DIR/hwmon_nvme_nolabel"
+mkdir -p "$NVME_NOLABEL_DIR/hwmon0"
+echo "nvme" > "$NVME_NOLABEL_DIR/hwmon0/name"
+echo "41000" > "$NVME_NOLABEL_DIR/hwmon0/temp1_input"
+echo "62000" > "$NVME_NOLABEL_DIR/hwmon0/temp2_input"
+
+MOCK_BIN_DIR="$TEST_TMP_DIR/mock_bin"
+mkdir -p "$MOCK_BIN_DIR"
+cat > "$MOCK_BIN_DIR/smartctl" << 'EOF'
+#!/bin/bash
+# Verify expected flags: -n standby -A -j <dev>
+has_n=0; has_A=0; has_j=0; dev=""
+while (( $# > 0 )); do
+    case "$1" in
+        -n) shift; [[ "${1:-}" == "standby" ]] && has_n=1 ;;
+        -A) has_A=1 ;;
+        -j) has_j=1 ;;
+        *) dev="$1" ;;
+    esac
+    shift || true
+done
+if (( has_n == 0 || has_A == 0 || has_j == 0 )); then
+    exit 1
+fi
+case "$dev" in
+    *disk_active)
+        printf '{\n  "temperature": {\n    "current": 48\n  }\n}\n'
+        exit 0
+        ;;
+    *disk_standby)
+        exit 2
+        ;;
+    *disk_warn_bit)
+        printf '{\n  "temperature": {\n    "current": 49\n  }\n}\n'
+        exit 32
+        ;;
+    *)
+        exit 1
+        ;;
+esac
+EOF
+chmod +x "$MOCK_BIN_DIR/smartctl"
+
+assert_eq "42000" \
+    "$(PATH="$MOCK_BIN_DIR:$PATH" bash -c 'source "$1"; read_disk_temps "$2" "$3"' _ "$FAN_SCRIPT" "$NVME_LABELED_DIR" "$TEST_TMP_DIR/disk_standby")" \
+    "read_disk_temps ignores NVMe controller Sensor 1 and standby SATA disk"
+
+assert_eq "41000" \
+    "$(PATH="$MOCK_BIN_DIR:$PATH" bash -c 'source "$1"; read_disk_temps "$2" "$3"' _ "$FAN_SCRIPT" "$NVME_NOLABEL_DIR" "$TEST_TMP_DIR/disk_standby")" \
+    "read_disk_temps falls back to NVMe temp1_input when labels are absent"
+
+assert_eq "42000 48000 49000" \
+    "$(PATH="$MOCK_BIN_DIR:$PATH" bash -c 'source "$1"; read_disk_temps "$2" "$3" "$4" "$5"' _ "$FAN_SCRIPT" "$NVME_LABELED_DIR" "$TEST_TMP_DIR/disk_active" "$TEST_TMP_DIR/disk_standby" "$TEST_TMP_DIR/disk_warn_bit")" \
+    "read_disk_temps probes SATA via smartctl -n standby -A -j even when NVMe is present"
+
+DRIVETEMP_DIR="$TEST_TMP_DIR/hwmon_drivetemp"
+mkdir -p "$DRIVETEMP_DIR/hwmon0" "$DRIVETEMP_DIR/hwmon1"
+echo "nvme" > "$DRIVETEMP_DIR/hwmon0/name"
+echo "Composite" > "$DRIVETEMP_DIR/hwmon0/temp1_label"
+echo "42000" > "$DRIVETEMP_DIR/hwmon0/temp1_input"
+echo "Sensor 1" > "$DRIVETEMP_DIR/hwmon0/temp2_label"
+echo "63000" > "$DRIVETEMP_DIR/hwmon0/temp2_input"
+echo "drivetemp" > "$DRIVETEMP_DIR/hwmon1/name"
+echo "46000" > "$DRIVETEMP_DIR/hwmon1/temp1_input"
+
+assert_eq "42000 46000" \
+    "$(PATH="$MOCK_BIN_DIR:$PATH" bash -c 'source "$1"; read_disk_temps "$2" "$3"' _ "$FAN_SCRIPT" "$DRIVETEMP_DIR" "$TEST_TMP_DIR/disk_active")" \
+    "read_disk_temps skips smartctl fallback when drivetemp is present"
+
+# ---------------------------------------------------------------------------
 # Summary
 # ---------------------------------------------------------------------------
 echo ""
