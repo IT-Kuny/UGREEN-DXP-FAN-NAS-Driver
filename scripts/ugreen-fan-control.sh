@@ -246,21 +246,57 @@ read_cpu_temp() {
     fi
 }
 
-# read_disk_temps -> prints space-separated list of temperatures in millidegrees
+# read_disk_temps [HWMON_ROOT] [SATA_DEV...]
+# -> prints space-separated list of temperatures in millidegrees
 read_disk_temps() {
-    local temps=() hwmon name temp_input v
+    local hwmon_root="${1:-/sys/class/hwmon}"
+    shift || true
+    local explicit_devs=0
+    local -a sata_devs=()
+    if (( $# > 0 )); then
+        explicit_devs=1
+        sata_devs=("$@")
+    else
+        sata_devs=(/dev/sd[a-z])
+    fi
 
-    # NVMe and drivetemp (kernel SATA temperature module)
-    for hwmon in /sys/class/hwmon/hwmon*; do
+    local temps=() drivetemp_found=0 hwmon name temp_input label_file label v
+
+    # NVMe (Composite only) and drivetemp (kernel SATA temperature module)
+    for hwmon in "$hwmon_root"/hwmon*; do
         [[ -f "$hwmon/name" ]] || continue
         name=$(cat "$hwmon/name" 2>/dev/null) || continue
         case "$name" in
-            nvme|drivetemp)
+            nvme)
+                # Prefer the Composite sensor and ignore controller ASIC sensors
+                # (e.g. Sensor 1 / temp2_input), which often idle 15-20 C hotter
+                # than NAND/Composite and pin DISK_FAN_CURVE at 100%.
+                local nvme_input=""
+                for label_file in "$hwmon"/temp*_label; do
+                    [[ -f "$label_file" ]] || continue
+                    label=$(cat "$label_file" 2>/dev/null) || continue
+                    if [[ "${label,,}" == "composite" ]]; then
+                        nvme_input="${label_file%_label}_input"
+                        break
+                    fi
+                done
+                if [[ -z "$nvme_input" || ! -f "$nvme_input" ]]; then
+                    nvme_input="$hwmon/temp1_input"
+                fi
+                if [[ -f "$nvme_input" ]]; then
+                    v=$(cat "$nvme_input" 2>/dev/null) || continue
+                    if (( v > 0 && v < 120000 )); then
+                        temps+=("$v")
+                    fi
+                fi
+                ;;
+            drivetemp)
                 for temp_input in "$hwmon"/temp*_input; do
                     [[ -f "$temp_input" ]] || continue
                     v=$(cat "$temp_input" 2>/dev/null) || continue
                     if (( v > 0 && v < 120000 )); then
                         temps+=("$v")
+                        drivetemp_found=1
                     fi
                 done
                 ;;
@@ -268,26 +304,34 @@ read_disk_temps() {
     done
 
     # Fallback: smartctl for SATA drives not covered by drivetemp.
-    # Only probe drives that are not in standby/sleep to avoid wake-ups.
-    if (( ${#temps[@]} == 0 )) && command -v smartctl &>/dev/null; then
+    # Run even if NVMe temperatures were already collected, and only probe
+    # drives that are not in standby/sleep to avoid wake-ups.
+    if (( drivetemp_found == 0 )) && command -v smartctl &>/dev/null; then
         local dev
-        for dev in /dev/sd[a-z]; do
-            [[ -b "$dev" ]] || continue
-
-            # -n standby exits non-zero (exit code bit 1 set) when drive is asleep
-            local state_json
-            state_json=$(smartctl -n standby -j "$dev" 2>/dev/null) || {
-                # bit 1 (value 2) in exit status means drive is in standby
-                local ec=$?
-                (( (ec & 2) != 0 )) && continue
-                # Other errors: skip this drive
+        for dev in "${sata_devs[@]}"; do
+            if (( explicit_devs == 0 )) && [[ ! -b "$dev" ]]; then
                 continue
-            }
+            fi
+
+            # -A is required for smartctl -j to include SMART temperature data.
+            # Bits 0-2 indicate CLI error, open/standby failure, or failed command;
+            # higher bits are non-fatal SMART status flags.
+            local state_json ec=0
+            state_json=$(smartctl -n standby -A -j "$dev" 2>/dev/null) || ec=$?
+            (( (ec & 7) != 0 )) && continue
 
             local temp
-            temp=$(echo "$state_json" | \
-                   awk -F'[",: ]+' '/"current"/{found=1; next} found{print int($1)*1000; exit}' \
-                   2>/dev/null) || continue
+            temp=$(printf '%s\n' "$state_json" | awk '
+                /"temperature"[[:space:]]*:[[:space:]]*\{/ { in_temp=1; next }
+                in_temp && /"current"[[:space:]]*:/ {
+                    sub(/^.*"current"[[:space:]]*:[[:space:]]*/, "")
+                    if (match($0, /^[0-9]+/)) {
+                        print substr($0, RSTART, RLENGTH) * 1000
+                        exit
+                    }
+                }
+                in_temp && /\}/ { in_temp=0 }
+            ' 2>/dev/null) || continue
             if [[ -n "$temp" ]] && (( temp > 0 && temp < 120000 )); then
                 temps+=("$temp")
             fi
